@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fetch high-severity CVEs, CISA KEV additions, and official security advisories."""
+"""Fetch daily high-severity CVEs, CISA KEV additions, and official security news for SaaS engineers."""
 
 from __future__ import annotations
 
@@ -27,1281 +27,609 @@ URL_RE = re.compile(r"https?://[^\s;|<>\"')]+")
 TAG_RE = re.compile(r"<[^>]+>")
 WS_RE = re.compile(r"\s+")
 
-NVD_API_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
-CISA_KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
-GHSA_API_URL = "https://api.github.com/advisories"
-JVNDB_NEW_RDF_URL = "https://jvndb.jvn.jp/ja/rss/jvndb_new.rdf"
-MSRC_RSS_URL = "https://api.msrc.microsoft.com/update-guide/rss"
+NVD_URL = "https://services.nvd.nist.gov/rest/json/cves/2.0"
+KEV_URL = "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
+GHSA_URL = "https://api.github.com/advisories"
+REF_RANK = {"Vendor Advisory": 0, "US Government Resource": 1, "Patch": 2, "Mitigation": 3, "Release Notes": 4}
 
-OFFICIAL_FEEDS: list[dict[str, Any]] = [
-    {
-        "id": "jpcert_alert",
-        "name": "JPCERT/CC 注意喚起・Weekly Report",
-        "category": "cert_jp",
-        "url": "https://www.jpcert.or.jp/rss/jpcert.rdf",
-        "base_url": "https://www.jpcert.or.jp/",
-        "is_cert_alert": True,
-    },
-    {
-        "id": "ipa_alert",
-        "name": "IPA 重要なセキュリティ情報",
-        "category": "cert_jp",
-        "url": "https://www.ipa.go.jp/security/rss/alert.rdf",
-        "base_url": "https://www.ipa.go.jp/",
-        "is_cert_alert": True,
-        "date_only_tz": "Asia/Tokyo",
-    },
-    {
-        "id": "jvn_rss",
-        "name": "JVN 脆弱性対策情報",
-        "category": "cert_jp",
-        "url": "https://jvn.jp/rss/jvn.rdf",
-        "base_url": "https://jvn.jp/",
-        "is_cert_alert": False,
-    },
-    {
-        "id": "jpcert_blog",
-        "name": "JPCERT/CC Eyes 公式ブログ",
-        "category": "cert_jp",
-        "url": "https://blogs.jpcert.or.jp/ja/atom.xml",
-        "base_url": "https://blogs.jpcert.or.jp/",
-        "is_cert_alert": False,
-    },
-    {
-        "id": "cisa_advisories",
-        "name": "CISA Cybersecurity Advisories",
-        "category": "cert_global",
-        "url": "https://www.cisa.gov/cybersecurity-advisories/all.xml",
-        "base_url": "https://www.cisa.gov/",
-        "is_cert_alert": True,
-    },
-    {
-        "id": "ncsc_uk",
-        "name": "NCSC-UK Advisories & News",
-        "category": "cert_global",
-        "url": "https://www.ncsc.gov.uk/api/1/services/v1/all-rss-feed.xml",
-        "base_url": "https://www.ncsc.gov.uk/",
-        "is_cert_alert": True,
-    },
-    {
-        "id": "chrome_releases",
-        "name": "Google Chrome Releases",
-        "category": "vendor",
-        "url": "https://chromereleases.googleblog.com/feeds/posts/default",
-        "base_url": "https://chromereleases.googleblog.com/",
-        "is_cert_alert": False,
-        "security_filter": True,
-    },
-    {
-        "id": "gcloud_bulletins",
-        "name": "Google Cloud Security Bulletins",
-        "category": "vendor",
-        "url": "https://cloud.google.com/feeds/google-cloud-security-bulletins.xml",
-        "base_url": "https://cloud.google.com/",
-        "is_cert_alert": False,
-    },
-    {
-        "id": "aws_bulletins",
-        "name": "AWS Security Bulletins",
-        "category": "vendor",
-        "url": "https://aws.amazon.com/security/security-bulletins/rss/feed/",
-        "base_url": "https://aws.amazon.com/",
-        "is_cert_alert": False,
-    },
+# (kind, source_name, url, is_cert_alert, default_tz_name)
+XML_FEEDS: list[tuple[str, str, str, bool, str | None]] = [
+    ("aws", "AWS Security Bulletins", "https://aws.amazon.com/security/security-bulletins/rss/feed/", True, None),
+    ("gcp", "Google Cloud Security Bulletins", "https://cloud.google.com/feeds/google-cloud-security-bulletins.xml", True, None),
+    ("chrome", "Google Chrome Releases", "https://chromereleases.googleblog.com/feeds/posts/default", False, None),
+    ("jpcert", "JPCERT/CC 注意喚起・Weekly Report", "https://www.jpcert.or.jp/rss/jpcert.rdf", True, "Asia/Tokyo"),
+    ("jpcert_blog", "JPCERT/CC Eyes 公式ブログ", "https://blogs.jpcert.or.jp/ja/atom.xml", False, None),
+    ("ipa", "IPA 重要なセキュリティ情報", "https://www.ipa.go.jp/security/rss/alert.rdf", True, "Asia/Tokyo"),
+    ("jvn", "JVN 脆弱性対策情報", "https://jvn.jp/rss/jvn.rdf", False, "Asia/Tokyo"),
+    ("cisa", "CISA Cybersecurity Advisories", "https://www.cisa.gov/cybersecurity-advisories/all.xml", True, None),
 ]
 
-REFERENCE_PRIORITY = {
-    "Vendor Advisory": 0,
-    "US Government Resource": 1,
-    "Patch": 2,
-    "Mitigation": 3,
-    "Release Notes": 4,
-    "Third Party Advisory": 5,
-    "Issue Tracking": 6,
-    "Exploit": 7,
-}
+NOISE_CNA_SUBSTR = (
+    "wordfence", "wpscan", "patchstack", "vuldb.com", "ics-cert", "nozominetworks",
+    "siemens", "schneider", "rockwell", "mitsubishielectric", "hikvision", "dahua",
+    "security@android.com", "qualcomm", "mediatek", "unisoc",
+)
+_WB_L = r"(?<![A-Za-z0-9_])"
+_WB_R = r"(?![A-Za-z0-9_])"
+NOISE_RE = re.compile(
+    _WB_L
+    + r"(?:wordpress|woocommerce|elementor|joomla|moodle|drupal\s+module|"
+    r"plc|scada|modbus|profinet|bacnet|icsa-\d|icsma-\d|industrial\s+control|"
+    r"d-link|tenda|totolink|tp-link|netgear|hikvision|dahua|qnap|synology\s+router|"
+    r"sourcecodester|code-projects|phpgurukul|campcodes|"
+    r"keyence|kv\s+studio|vt\s+studio|melsec|powercms|"
+    r"adobe\s+(?:acrobat|reader|photoshop|illustrator|indesign|premiere|after\s+effects)|"
+    r"laserjet|inkjet|printer\s+firmware|smart\s+tv|ip\s+camera)"
+    + _WB_R
+    + r"|キーエンス|PowerCMS|タブレットのAndroid|制御システム|産業用",
+    re.IGNORECASE,
+)
+
+SAAS_ECOSYSTEMS = {"npm", "pip", "go", "rust", "rubygems", "maven", "composer", "nuget", "actions"}
+SAAS_RE = re.compile(
+    _WB_L
+    + r"(?:aws|amazon\s+web\s+services|google\s+cloud|gcp|azure|cloudflare|vercel|netlify|fastly|supabase|datadog|okta|auth0|stripe|"
+    r"linux\s+kernel|ubuntu|debian|alpine|red\s*hat|rhel|docker|containerd|runc|podman|buildkit|kubernetes|k8s|helm|istio|envoy|cilium|argocd|argo\s+cd|harbor|terraform|opentofu|ansible|pulumi|vault|consul|"
+    r"nginx|apache\s+http|httpd|tomcat|jetty|netty|caddy|traefik|haproxy|varnish|unbound|coredns|bind\s*9|"
+    r"openssl|boringssl|libressl|rustls|gnutls|openssh|libssh|curl|libcurl|glibc|musl|libxml2|libwebp|imagemagick|ffmpeg|git|sudo|systemd|"
+    r"node\.?js|v8|deno|bun|npm|pnpm|yarn|typescript|react|next\.?js|nuxt|vue|svelte|astro|vite|webpack|express|fastify|nestjs|hono|"
+    r"python|cpython|pypi|django|flask|fastapi|uvicorn|gunicorn|pydantic|celery|jinja2|"
+    r"golang|go\s+stdlib|rust|cargo|tokio|hyper|axum|ruby|rails|rubygems|puma|sidekiq|"
+    r"openjdk|java\s+se|jdk|spring\s+(?:boot|framework|security|cloud)|kotlin|gradle|maven|"
+    r"laravel|symfony|composer|asp\.net|\.net\s+(?:core|framework|runtime)|"
+    r"graphql|apollo|grpc|protobuf|prisma|typeorm|sequelize|hibernate|"
+    r"postgresql|postgres|mysql|mariadb|sqlite|redis|valkey|memcached|mongodb|elasticsearch|opensearch|clickhouse|kafka|rabbitmq|nats|pgbouncer|"
+    r"github|gitlab|bitbucket|circleci|jenkins|buildkite|keycloak|oauth|openid|oidc|saml|jwt|webauthn|passkey|"
+    r"vscode|visual\s+studio\s+code|cursor|jetbrains|claude|anthropic|openai|langchain|llamaindex|vllm|ollama|mcp|model\s+context\s+protocol|sandbox\s+escape|"
+    r"google\s+chrome|chromium|webkit|safari|firefox|macos)"
+    + _WB_R,
+    re.IGNORECASE,
+)
+SAAS_NEWS_RE = re.compile(
+    r"サプライチェーン|supply\s+chain|不正アクセス|認証情報|credential|api\s*key|token|悪用|ランサムウェア|ゼロデイ|zero-day|AI悪用|AIリソース|クラウド|脆弱性悪用",
+    re.IGNORECASE,
+)
 
 
-def clean_text(raw: str | None, max_len: int = 360) -> str:
+def is_saas_relevant(text: str, source: str = "", ecosystems: list[str] | None = None, is_news: bool = False) -> bool:
+    src_low = source.lower()
+    if any(n in src_low for n in NOISE_CNA_SUBSTR) or NOISE_RE.search(text):
+        return False
+    if ecosystems and any(e.lower() in SAAS_ECOSYSTEMS for e in ecosystems):
+        return True
+    if SAAS_RE.search(text):
+        return True
+    return bool(is_news and SAAS_NEWS_RE.search(text))
+
+
+def clean(raw: str | None, limit: int = 340) -> str:
     if not raw:
         return ""
-    unescaped = html.unescape(raw)
-    stripped = TAG_RE.sub(" ", unescaped)
-    compact = WS_RE.sub(" ", stripped).strip()
-    if max_len and len(compact) > max_len:
-        return compact[: max_len - 1].rstrip() + "…"
-    return compact
+    txt = WS_RE.sub(" ", TAG_RE.sub(" ", html.unescape(raw))).strip()
+    return (txt[: limit - 1].rstrip() + "…") if limit and len(txt) > limit else txt
 
 
-def extract_cves(text: str | None) -> list[str]:
-    if not text:
-        return []
-    seen: dict[str, None] = {}
-    for match in CVE_RE.findall(text):
-        seen[match.upper()] = None
-    return list(seen.keys())
+def find_cves(text: str | None) -> list[str]:
+    return list(dict.fromkeys(m.upper() for m in CVE_RE.findall(text or "")))
 
 
-def http_get(
-    url: str,
-    timeout: int = 20,
-    headers: dict[str, str] | None = None,
-    retries: int = 1,
-) -> bytes:
-    req_headers = {"User-Agent": USER_AGENT, "Accept": "*/*"}
-    if headers:
-        req_headers.update(headers)
-    req = urllib.request.Request(url, headers=req_headers)
-    last_exc: Exception | None = None
+def sev_label(score: float) -> str:
+    return "CRITICAL" if score >= 9.0 else "HIGH" if score >= 7.0 else "MEDIUM" if score >= 4.0 else "LOW"
+
+
+def http_get(url: str, timeout: int = 20, headers: dict[str, str] | None = None, retries: int = 1) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*", **(headers or {})})
     for attempt in range(retries + 1):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return resp.read()
         except urllib.error.HTTPError as exc:
-            last_exc = exc
             if exc.code in (429, 500, 502, 503, 504) and attempt < retries:
                 time.sleep(1.8 * (attempt + 1))
                 continue
             raise
-        except urllib.error.URLError as exc:
-            last_exc = exc
+        except urllib.error.URLError:
             if attempt < retries:
                 time.sleep(1.5 * (attempt + 1))
                 continue
             raise
-    assert last_exc is not None
-    raise last_exc
+    raise RuntimeError(f"Unreachable: {url}")
 
 
-def parse_timestamp(raw: str | None, default_tz: ZoneInfo | timezone = timezone.utc) -> tuple[datetime | None, bool]:
-    """Return (UTC-aware datetime, is_date_only)."""
-    if not raw:
-        return None, False
-    text = raw.strip()
+def parse_ts(raw: str | None, default_tz: ZoneInfo | timezone = timezone.utc) -> tuple[datetime | None, bool]:
+    text = (raw or "").strip()
     if not text:
         return None, False
-
     if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
-        d = date.fromisoformat(text)
-        dt = datetime.combine(d, dtime(0, 0), tzinfo=default_tz)
-        return dt.astimezone(timezone.utc), True
-
-    iso_candidate = text
-    if iso_candidate.endswith("Z"):
-        iso_candidate = iso_candidate[:-1] + "+00:00"
-    # Normalize YYYY-MM-DDTHH:MM+09:00 -> YYYY-MM-DDTHH:MM:00+09:00 for older Python compatibility.
-    iso_candidate = re.sub(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})([+-]\d{2}:?\d{2})$", r"\1:00\2", iso_candidate)
+        return datetime.combine(date.fromisoformat(text), dtime(0, 0), tzinfo=default_tz).astimezone(timezone.utc), True
+    iso = re.sub(
+        r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2})([+-]\d{2}:?\d{2})$",
+        r"\1:00\2",
+        text.removesuffix("Z") + ("+00:00" if text.endswith("Z") else ""),
+    )
     try:
-        dt = datetime.fromisoformat(iso_candidate)
-        is_midnight_only = (
-            dt.hour == 0 and dt.minute == 0 and dt.second == 0 and dt.microsecond == 0 and "T00:00:00" in text
-        )
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=default_tz)
-        return dt.astimezone(timezone.utc), is_midnight_only
+        dt = datetime.fromisoformat(iso)
+        dt = dt if dt.tzinfo else dt.replace(tzinfo=default_tz)
+        return dt.astimezone(timezone.utc), ("T00:00:00" in text and dt.time() == dtime(0, 0))
     except ValueError:
         pass
-
     try:
         dt = email.utils.parsedate_to_datetime(text)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=default_tz)
-        return dt.astimezone(timezone.utc), False
+        return (dt if dt.tzinfo else dt.replace(tzinfo=default_tz)).astimezone(timezone.utc), False
     except (TypeError, ValueError):
         return None, False
 
 
-def in_window(
-    dt_utc: datetime | None,
-    is_date_only: bool,
-    start_utc: datetime,
-    end_utc: datetime,
-    date_tz: ZoneInfo | timezone = timezone.utc,
-) -> bool:
+def in_window(dt_utc: datetime | None, date_only: bool, start_utc: datetime, end_utc: datetime, tz: ZoneInfo | timezone = timezone.utc) -> bool:
     if dt_utc is None:
         return False
-    if not is_date_only:
+    if not date_only:
         return start_utc <= dt_utc <= end_utc
-    local_date = dt_utc.astimezone(date_tz).date()
-    day_start = datetime.combine(local_date, dtime(0, 0), tzinfo=date_tz).astimezone(timezone.utc)
-    day_end = datetime.combine(local_date, dtime(23, 59, 59, 999999), tzinfo=date_tz).astimezone(timezone.utc)
-    return day_start <= end_utc and day_end >= start_utc
+    d = dt_utc.astimezone(tz).date()
+    d0 = datetime.combine(d, dtime(0, 0), tzinfo=tz).astimezone(timezone.utc)
+    d1 = datetime.combine(d, dtime(23, 59, 59, 999999), tzinfo=tz).astimezone(timezone.utc)
+    return d0 <= end_utc and d1 >= start_utc
 
 
-def local_tag(tag: str) -> str:
-    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+def fetch_nvd(start_utc: datetime, end_utc: datetime, timeout: int) -> tuple[int, list[dict[str, Any]]]:
+    hdrs = {"apiKey": k} if (k := os.environ.get("NVD_API_KEY", "").strip()) else {}
+    p_start = max(start_utc, end_utc - timedelta(days=119)).strftime("%Y-%m-%dT%H:%M:%S.000")
+    p_end = end_utc.strftime("%Y-%m-%dT%H:%M:%S.000")
+    items: list[dict[str, Any]] = []
+    idx, total = 0, 0
 
-
-def severity_for_score(score: float) -> str:
-    if score >= 9.0:
-        return "CRITICAL"
-    if score >= 7.0:
-        return "HIGH"
-    if score >= 4.0:
-        return "MEDIUM"
-    if score > 0.0:
-        return "LOW"
-    return "NONE"
-
-
-def extract_nvd_cvss(metrics: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-    """Return (best_metric_across_v4_v3, nvd_primary_metric)."""
-    candidates: list[dict[str, Any]] = []
-    version_map = [
-        ("cvssMetricV40", "4.0", 4),
-        ("cvssMetricV31", "3.1", 3),
-        ("cvssMetricV30", "3.0", 2),
-        ("cvssMetricV2", "2.0", 1),
-    ]
-    nvd_primary: dict[str, Any] | None = None
-    has_v3_or_v4 = any(metrics.get(k) for k, _, _ in version_map[:3])
-
-    for key, ver_label, ver_rank in version_map:
-        if has_v3_or_v4 and key == "cvssMetricV2":
-            continue
-        for item in metrics.get(key, []) or []:
-            data = item.get("cvssData") or {}
-            score = data.get("baseScore")
-            if score is None:
-                continue
-            score_f = float(score)
-            sev = (data.get("baseSeverity") or item.get("baseSeverity") or severity_for_score(score_f)).upper()
-            source = item.get("source") or ""
-            mtype = item.get("type") or ""
-            is_nvd = source == "nvd@nist.gov" or (mtype == "Primary" and "nist.gov" in source)
-            entry = {
-                "version": ver_label,
-                "version_rank": ver_rank,
-                "score": score_f,
-                "severity": sev,
-                "vector": data.get("vectorString") or "",
-                "source": source,
-                "role": "NVD" if is_nvd else f"CNA/ADP ({source})" if source else "CNA/ADP",
-                "is_primary": mtype == "Primary",
-                "is_nvd": is_nvd,
-            }
-            candidates.append(entry)
-            if is_nvd and (nvd_primary is None or entry["version_rank"] > nvd_primary["version_rank"]):
-                nvd_primary = entry
-
-    if not candidates:
-        return None, None
-
-    candidates.sort(
-        key=lambda c: (c["score"], 1 if c["is_nvd"] else 0, 1 if c["is_primary"] else 0, c["version_rank"]),
-        reverse=True,
-    )
-    return candidates[0], nvd_primary
-
-
-def extract_cpe_products(configurations: list[dict[str, Any]] | None) -> list[str]:
-    products: dict[str, None] = {}
-    for cfg in configurations or []:
-        for node in cfg.get("nodes", []) or []:
-            for match in node.get("cpeMatch", []) or []:
-                if not match.get("vulnerable", True):
-                    continue
-                criteria = match.get("criteria") or ""
-                parts = criteria.split(":")
-                if len(parts) >= 5 and parts[0] == "cpe" and parts[1] == "2.3":
-                    vendor = parts[3].replace("_", " ").strip()
-                    product = parts[4].replace("_", " ").strip()
-                    if vendor and product and vendor != "*" and product != "*":
-                        label = product if vendor.lower() == product.lower() else f"{vendor} {product}"
-                        products[label] = None
-                if len(products) >= 5:
-                    return list(products.keys())
-    return list(products.keys())
-
-
-def fetch_nvd(start_utc: datetime, end_utc: datetime, timeout: int) -> dict[str, Any]:
-    headers: dict[str, str] = {}
-    api_key = os.environ.get("NVD_API_KEY", "").strip()
-    if api_key:
-        headers["apiKey"] = api_key
-
-    # NVD limits pubStartDate..pubEndDate to 120 consecutive days.
-    effective_start = max(start_utc, end_utc - timedelta(days=119))
-    pub_start = effective_start.strftime("%Y-%m-%dT%H:%M:%S.000")
-    pub_end = end_utc.strftime("%Y-%m-%dT%H:%M:%S.000")
-
-    results: list[dict[str, Any]] = []
-    start_index = 0
-    total_results = 0
-    max_pages = 5
-    pages = 0
-
-    while pages < max_pages:
-        params = urllib.parse.urlencode(
-            {
-                "pubStartDate": pub_start,
-                "pubEndDate": pub_end,
-                "resultsPerPage": 2000,
-                "startIndex": start_index,
-            }
-        )
-        raw = http_get(f"{NVD_API_URL}?{params}", timeout=max(timeout, 25), headers=headers, retries=2)
-        payload = json.loads(raw.decode("utf-8"))
-        total_results = int(payload.get("totalResults") or 0)
+    for _ in range(5):
+        qs = urllib.parse.urlencode({"pubStartDate": p_start, "pubEndDate": p_end, "resultsPerPage": 2000, "startIndex": idx})
+        payload = json.loads(http_get(f"{NVD_URL}?{qs}", timeout=max(timeout, 25), headers=hdrs, retries=2))
+        total = int(payload.get("totalResults") or 0)
         vulns = payload.get("vulnerabilities") or []
         if not vulns:
             break
-
-        for wrapper in vulns:
-            cve = wrapper.get("cve") or {}
-            cve_id = (cve.get("id") or "").upper()
-            status = cve.get("vulnStatus") or ""
-            if not cve_id or status == "Rejected":
+        for w in vulns:
+            cve = w.get("cve") or {}
+            cid = (cve.get("id") or "").upper()
+            if not cid or cve.get("vulnStatus") == "Rejected":
                 continue
-
-            best_cvss, nvd_primary = extract_nvd_cvss(cve.get("metrics") or {})
-            descs = cve.get("descriptions") or []
-            desc_en = next((d.get("value") for d in descs if d.get("lang") == "en"), "")
-            desc_any = desc_en or (descs[0].get("value") if descs else "")
-
-            cwes: list[str] = []
-            for w in cve.get("weaknesses") or []:
-                for wd in w.get("description") or []:
-                    val = (wd.get("value") or "").strip()
-                    if val.startswith("CWE-") and val not in cwes:
-                        cwes.append(val)
-
-            refs_raw = cve.get("references") or []
-            scored_refs: list[tuple[int, str, list[str]]] = []
-            seen_urls: set[str] = set()
-            for ref in refs_raw:
-                u = (ref.get("url") or "").strip()
-                if not u or u in seen_urls:
+            metrics = cve.get("metrics") or {}
+            has_v34 = any(metrics.get(k) for k in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30"))
+            cands = []
+            for mkey, ver, vrank in (("cvssMetricV40", "4.0", 4), ("cvssMetricV31", "3.1", 3), ("cvssMetricV30", "3.0", 2), ("cvssMetricV2", "2.0", 1)):
+                if has_v34 and mkey == "cvssMetricV2":
                     continue
-                seen_urls.add(u)
-                tags = [t for t in (ref.get("tags") or []) if isinstance(t, str)]
-                best_tag_rank = min((REFERENCE_PRIORITY.get(t, 99) for t in tags), default=99)
-                scored_refs.append((best_tag_rank, u, tags))
-            scored_refs.sort(key=lambda r: r[0])
+                for m in metrics.get(mkey) or []:
+                    cd = m.get("cvssData") or {}
+                    if cd.get("baseScore") is None:
+                        continue
+                    sc, src = float(cd["baseScore"]), m.get("source") or ""
+                    is_nvd = src == "nvd@nist.gov" or (m.get("type") == "Primary" and "nist.gov" in src)
+                    cands.append((
+                        (sc, 1 if is_nvd else 0, 1 if m.get("type") == "Primary" else 0, vrank),
+                        {
+                            "score": sc,
+                            "severity": (cd.get("baseSeverity") or m.get("baseSeverity") or sev_label(sc)).upper(),
+                            "version": ver,
+                            "role": "NVD" if is_nvd else f"CNA/ADP ({src})" if src else "CNA/ADP",
+                            "vector": cd.get("vectorString") or "",
+                        },
+                    ))
+            best = max(cands, key=lambda x: x[0])[1] if cands else None
+            descs = cve.get("descriptions") or []
+            desc = next((d.get("value") for d in descs if d.get("lang") == "en"), descs[0].get("value") if descs else "")
 
-            pub_dt, _ = parse_timestamp(cve.get("published"), timezone.utc)
-            products = extract_cpe_products(cve.get("configurations"))
-            source_id = cve.get("sourceIdentifier") or ""
+            prods: list[str] = []
+            for cfg in cve.get("configurations") or []:
+                for node in cfg.get("nodes") or []:
+                    for cm in node.get("cpeMatch") or []:
+                        parts = (cm.get("criteria") or "").split(":")
+                        if cm.get("vulnerable", True) and len(parts) >= 5 and parts[0] == "cpe":
+                            v, p = parts[3].replace("_", " ").strip(), parts[4].replace("_", " ").strip()
+                            if v not in ("", "*") and p not in ("", "*"):
+                                lbl = p if v.lower() == p.lower() else f"{v} {p}"
+                                if lbl not in prods:
+                                    prods.append(lbl)
 
-            results.append(
+            refs = sorted(
                 {
-                    "cve_id": cve_id,
-                    "published_utc": pub_dt.isoformat() if pub_dt else (cve.get("published") or ""),
-                    "vuln_status": status,
-                    "source_identifier": source_id,
-                    "description": clean_text(desc_any, 420),
-                    "best_cvss": best_cvss,
-                    "nvd_primary_cvss": nvd_primary,
-                    "cwes": cwes[:4],
-                    "products": products,
-                    "nvd_url": f"https://nvd.nist.gov/vuln/detail/{cve_id}",
-                    "cve_org_url": f"https://www.cve.org/CVERecord?id={cve_id}",
-                    "references": [{"url": u, "tags": tags} for _, u, tags in scored_refs[:5]],
-                    "cisa_exploit_add": cve.get("cisaExploitAdd"),
-                    "cisa_required_action": cve.get("cisaRequiredAction"),
-                }
+                    r["url"].strip(): min((REF_RANK.get(t, 99) for t in (r.get("tags") or [])), default=99)
+                    for r in (cve.get("references") or [])
+                    if (r.get("url") or "").strip()
+                }.items(),
+                key=lambda kv: kv[1],
             )
-
-        start_index += len(vulns)
-        pages += 1
-        if start_index >= total_results:
+            pub_dt, _ = parse_ts(cve.get("published"), timezone.utc)
+            items.append({
+                "id": cid,
+                "published_utc": pub_dt.isoformat() if pub_dt else "",
+                "source": cve.get("sourceIdentifier") or "",
+                "cvss": best,
+                "description": clean(desc, 400),
+                "targets": prods[:4],
+                "urls": [f"https://nvd.nist.gov/vuln/detail/{cid}", f"https://www.cve.org/CVERecord?id={cid}", *[u for u, _ in refs[:3]]],
+                "in_kev": bool(cve.get("cisaExploitAdd")),
+            })
+        idx += len(vulns)
+        if idx >= total:
             break
+    return total, items
 
-    return {"total_published": total_results, "fetched_non_rejected": len(results), "items": results}
 
-
-def fetch_cisa_kev(start_utc: datetime, end_utc: datetime, timeout: int) -> dict[str, Any]:
-    raw = http_get(CISA_KEV_URL, timeout=timeout, retries=1)
-    payload = json.loads(raw.decode("utf-8"))
-    us_eastern = ZoneInfo("America/New_York")
-
-    all_kev: dict[str, dict[str, Any]] = {}
-    added_in_window: list[dict[str, Any]] = []
-
+def fetch_kev(start_utc: datetime, end_utc: datetime, timeout: int) -> tuple[set[str], list[dict[str, Any]]]:
+    payload = json.loads(http_get(KEV_URL, timeout=timeout))
+    est = ZoneInfo("America/New_York")
+    all_ids: set[str] = set()
+    added: list[dict[str, Any]] = []
     for v in payload.get("vulnerabilities") or []:
-        cve_id = (v.get("cveID") or "").upper()
-        if not cve_id:
+        cid = (v.get("cveID") or "").upper()
+        if not cid:
             continue
-        date_added = (v.get("dateAdded") or "").strip()
-        notes_raw = (v.get("notes") or "").strip()
-        note_urls = list(dict.fromkeys(u.rstrip(".,;") for u in URL_RE.findall(notes_raw)))
-        entry = {
-            "cve_id": cve_id,
-            "vendor": (v.get("vendorProject") or "").strip(),
-            "product": (v.get("product") or "").strip(),
-            "name": (v.get("vulnerabilityName") or "").strip(),
-            "date_added": date_added,
-            "short_description": clean_text(v.get("shortDescription"), 360),
-            "required_action": clean_text(v.get("requiredAction"), 240),
-            "due_date": (v.get("dueDate") or "").strip(),
-            "ransomware_use": (v.get("knownRansomwareCampaignUse") or "").strip(),
-            "notes": notes_raw,
-            "note_urls": note_urls[:4],
-            "kev_catalog_url": "https://www.cisa.gov/known-exploited-vulnerabilities-catalog",
-            "nvd_url": f"https://nvd.nist.gov/vuln/detail/{cve_id}",
-        }
-        all_kev[cve_id] = entry
-        dt_utc, is_date_only = parse_timestamp(date_added, us_eastern)
-        if in_window(dt_utc, is_date_only, start_utc, end_utc, us_eastern):
-            added_in_window.append(entry)
-
-    added_in_window.sort(key=lambda x: (x["date_added"], x["cve_id"]), reverse=True)
-    return {
-        "catalog_version": payload.get("catalogVersion"),
-        "date_released": payload.get("dateReleased"),
-        "all_kev": all_kev,
-        "added_in_window": added_in_window,
-    }
+        all_ids.add(cid)
+        d_add = (v.get("dateAdded") or "").strip()
+        dt_utc, d_only = parse_ts(d_add, est)
+        if in_window(dt_utc, d_only, start_utc, end_utc, est):
+            note_urls = list(dict.fromkeys(u.rstrip(".,;") for u in URL_RE.findall(v.get("notes") or "")))
+            added.append({
+                "cve_id": cid,
+                "product": f"{(v.get('vendorProject') or '').strip()} {(v.get('product') or '').strip()}".strip(),
+                "name": (v.get("vulnerabilityName") or "").strip(),
+                "date_added": d_add,
+                "due_date": (v.get("dueDate") or "").strip(),
+                "ransomware": (v.get("knownRansomwareCampaignUse") or "").strip(),
+                "description": clean(v.get("shortDescription"), 340),
+                "action": clean(v.get("requiredAction"), 220),
+                "urls": list(dict.fromkeys([*note_urls, f"https://nvd.nist.gov/vuln/detail/{cid}", "https://www.cisa.gov/known-exploited-vulnerabilities-catalog"]))[:4],
+            })
+    added.sort(key=lambda x: (x["date_added"], x["cve_id"]), reverse=True)
+    return all_ids, added
 
 
 def fetch_ghsa(start_utc: datetime, end_utc: datetime, timeout: int) -> list[dict[str, Any]]:
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-
-    since_date = (start_utc - timedelta(days=1)).strftime("%Y-%m-%d")
-    collected: dict[str, dict[str, Any]] = {}
-
-    for severity in ("critical", "high"):
-        params = urllib.parse.urlencode(
-            {
-                "type": "reviewed",
-                "severity": severity,
-                "published": f">={since_date}",
-                "per_page": 100,
-            }
-        )
-        raw = http_get(f"{GHSA_API_URL}?{params}", timeout=timeout, headers=headers, retries=1)
-        items = json.loads(raw.decode("utf-8"))
-        for adv in items:
-            ghsa_id = adv.get("ghsa_id") or ""
-            if not ghsa_id or adv.get("withdrawn_at"):
+    hdrs = {"Accept": "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28"}
+    if tok := os.environ.get("GITHUB_TOKEN", "").strip():
+        hdrs["Authorization"] = f"Bearer {tok}"
+    since = (start_utc - timedelta(days=1)).strftime("%Y-%m-%d")
+    out: dict[str, dict[str, Any]] = {}
+    for sev in ("critical", "high"):
+        qs = urllib.parse.urlencode({"type": "reviewed", "severity": sev, "published": f">={since}", "per_page": 100})
+        for adv in json.loads(http_get(f"{GHSA_URL}?{qs}", timeout=timeout, headers=hdrs)):
+            gid = adv.get("ghsa_id") or ""
+            pub_dt, _ = parse_ts(adv.get("published_at"), timezone.utc)
+            if not gid or adv.get("withdrawn_at") or not pub_dt or not (start_utc <= pub_dt <= end_utc):
                 continue
-            pub_dt, _ = parse_timestamp(adv.get("published_at"), timezone.utc)
-            if not pub_dt or not (start_utc <= pub_dt <= end_utc):
-                continue
-
-            cvss_obj = adv.get("cvss") or {}
-            score = cvss_obj.get("score")
-            vector = cvss_obj.get("vector_string") or ""
-            version = "3.1" if vector.startswith("CVSS:3.1") else "3.0" if vector.startswith("CVSS:3.0") else ""
-            cvss_sev = adv.get("cvss_severities") or {}
-            v4 = cvss_sev.get("cvss_v4") or {}
-            v3 = cvss_sev.get("cvss_v3") or {}
-            if (score is None or float(score) == 0.0) and v4.get("score"):
-                score = v4.get("score")
-                vector = v4.get("vector_string") or vector
-                version = "4.0"
-            elif (score is None or float(score) == 0.0) and v3.get("score"):
-                score = v3.get("score")
-                vector = v3.get("vector_string") or vector
-                version = "3.1"
-
-            score_f = float(score) if score is not None else (9.0 if severity == "critical" else 7.5)
-
-            packages: list[str] = []
-            ecosystems: list[str] = []
-            patched: list[str] = []
-            for vuln in adv.get("vulnerabilities") or []:
-                pkg = vuln.get("package") or {}
-                eco = (pkg.get("ecosystem") or "").strip()
-                name = (pkg.get("name") or "").strip()
-                fpv = (vuln.get("first_patched_version") or "").strip()
-                if eco and eco not in ecosystems:
-                    ecosystems.append(eco)
-                if name:
-                    label = f"{eco}:{name}" if eco else name
-                    if label not in packages:
-                        packages.append(label)
-                if fpv and fpv not in patched:
-                    patched.append(fpv)
-
-            collected[ghsa_id] = {
-                "ghsa_id": ghsa_id,
-                "cve_id": (adv.get("cve_id") or "").upper() or None,
+            c_obj, c_sev = adv.get("cvss") or {}, adv.get("cvss_severities") or {}
+            v4, v3 = c_sev.get("cvss_v4") or {}, c_sev.get("cvss_v3") or {}
+            sc, vec, ver = c_obj.get("score"), c_obj.get("vector_string") or "", ""
+            if not sc and v4.get("score"):
+                sc, vec, ver = v4["score"], v4.get("vector_string") or "", "4.0"
+            elif not sc and v3.get("score"):
+                sc, vec, ver = v3["score"], v3.get("vector_string") or "", "3.1"
+            else:
+                ver = "3.1" if vec.startswith("CVSS:3.1") else "3.0" if vec.startswith("CVSS:3.0") else "GHSA"
+            sc_f = float(sc) if sc else (9.0 if sev == "critical" else 7.5)
+            pkgs, ecos, patched = [], [], []
+            for vu in adv.get("vulnerabilities") or []:
+                pk = vu.get("package") or {}
+                eco, nm, fp = (pk.get("ecosystem") or "").strip(), (pk.get("name") or "").strip(), (vu.get("first_patched_version") or "").strip()
+                if eco and eco not in ecos:
+                    ecos.append(eco)
+                if nm and (lbl := f"{eco}:{nm}" if eco else nm) not in pkgs:
+                    pkgs.append(lbl)
+                if fp and fp not in patched:
+                    patched.append(fp)
+            cid = (adv.get("cve_id") or "").upper() or None
+            hurl = adv.get("html_url") or f"https://github.com/advisories/{gid}"
+            out[gid] = {
+                "id": cid or gid,
                 "published_utc": pub_dt.isoformat(),
-                "severity": (adv.get("severity") or severity).upper(),
-                "score": score_f,
-                "cvss_version": version or "GHSA",
-                "vector": vector,
-                "summary": clean_text(adv.get("summary"), 240),
-                "description": clean_text(adv.get("description"), 340),
-                "html_url": adv.get("html_url") or f"https://github.com/advisories/{ghsa_id}",
-                "packages": packages[:5],
-                "ecosystems": ecosystems,
-                "patched_versions": patched[:4],
-                "references": [r for r in (adv.get("references") or []) if isinstance(r, str)][:4],
+                "source": "GHSA",
+                "title": clean(adv.get("summary"), 220),
+                "description": clean(adv.get("description") or adv.get("summary"), 340),
+                "cvss": {"score": sc_f, "severity": (adv.get("severity") or sev).upper(), "version": ver, "role": "GHSA", "vector": vec},
+                "targets": pkgs[:4],
+                "ecosystems": ecos,
+                "patched": patched[:4],
+                "urls": [hurl, *([f"https://nvd.nist.gov/vuln/detail/{cid}"] if cid else []), *[r for r in (adv.get("references") or []) if isinstance(r, str)][:2]],
             }
-
-    return list(collected.values())
-
-
-def fetch_jvndb(start_utc: datetime, end_utc: datetime, timeout: int) -> list[dict[str, Any]]:
-    raw = http_get(JVNDB_NEW_RDF_URL, timeout=max(timeout, 25), retries=1)
-    text = raw.decode("utf-8-sig", errors="replace")
-    root = ET.fromstring(text)
-    jst = ZoneInfo("Asia/Tokyo")
-
-    entries: list[dict[str, Any]] = []
-    for item in root.iter():
-        if local_tag(item.tag) != "item":
-            continue
-        title = ""
-        link = ""
-        desc = ""
-        jvndb_id = ""
-        issued_raw = ""
-        date_raw = ""
-        cves: list[str] = []
-        products: list[str] = []
-        best_score = 0.0
-        best_cvss: dict[str, Any] | None = None
-
-        for child in item:
-            ctag = local_tag(child.tag)
-            ctxt = (child.text or "").strip()
-            if ctag == "title":
-                title = ctxt
-            elif ctag == "link":
-                link = ctxt
-            elif ctag == "description":
-                desc = ctxt
-            elif ctag == "identifier":
-                jvndb_id = ctxt
-            elif ctag == "issued":
-                issued_raw = ctxt
-            elif ctag == "date" and not date_raw:
-                date_raw = ctxt
-            elif ctag == "references":
-                ref_id = (child.attrib.get("id") or "").upper()
-                if ref_id.startswith("CVE-") and ref_id not in cves:
-                    cves.append(ref_id)
-            elif ctag == "cpe":
-                vendor = (child.attrib.get("vendor") or "").strip()
-                product = (child.attrib.get("product") or "").strip()
-                if vendor or product:
-                    label = f"{vendor} {product}".strip()
-                    if label not in products:
-                        products.append(label)
-            elif ctag == "cvss":
-                try:
-                    sc = float(child.attrib.get("score") or 0.0)
-                except ValueError:
-                    sc = 0.0
-                if sc >= best_score:
-                    best_score = sc
-                    best_cvss = {
-                        "version": child.attrib.get("version") or "",
-                        "score": sc,
-                        "severity": (child.attrib.get("severity") or severity_for_score(sc)).upper(),
-                        "vector": child.attrib.get("vector") or "",
-                        "role": "JVN iPedia",
-                    }
-
-        dt_utc, is_date_only = parse_timestamp(issued_raw or date_raw, jst)
-        if not in_window(dt_utc, is_date_only, start_utc, end_utc, jst):
-            continue
-
-        for m in extract_cves(f"{title} {desc}"):
-            if m not in cves:
-                cves.append(m)
-
-        entries.append(
-            {
-                "jvndb_id": jvndb_id,
-                "cves": cves,
-                "published_utc": dt_utc.isoformat() if dt_utc else "",
-                "title": clean_text(title, 200),
-                "description": clean_text(desc, 340),
-                "link": link,
-                "products": products[:5],
-                "cvss": best_cvss,
-            }
-        )
-    return entries
+    return list(out.values())
 
 
-def fetch_msrc_rss(start_utc: datetime, end_utc: datetime, timeout: int) -> list[dict[str, Any]]:
-    raw = http_get(MSRC_RSS_URL, timeout=timeout, retries=1)
-    text = raw.decode("utf-8-sig", errors="replace")
-    root = ET.fromstring(text)
-    items: list[dict[str, Any]] = []
+def fetch_xml_feed(spec: tuple[str, str, str, bool, str | None], start_utc: datetime, end_utc: datetime, timeout: int) -> list[dict[str, Any]]:
+    kind, name, url, is_cert, tz_name = spec
+    tz = ZoneInfo(tz_name) if tz_name else timezone.utc
+    root = ET.fromstring(http_get(url, timeout=timeout).decode("utf-8-sig", errors="replace"))
+    out: list[dict[str, Any]] = []
+
     for el in root.iter():
-        if local_tag(el.tag) != "item":
+        if el.tag.rsplit("}", 1)[-1] not in ("item", "entry"):
             continue
-        title = ""
-        link = ""
-        desc = ""
-        pub = ""
-        guid = ""
+        title = link = summary = pub = upd = ""
         for c in el:
-            ctag = local_tag(c.tag)
-            ctxt = (c.text or "").strip()
-            if ctag == "title":
-                title = ctxt
-            elif ctag == "link":
-                link = ctxt
-            elif ctag == "description":
-                desc = ctxt
-            elif ctag == "pubDate":
-                pub = ctxt
-            elif ctag == "guid":
-                guid = ctxt
-        dt_utc, is_date_only = parse_timestamp(pub, timezone.utc)
-        if not in_window(dt_utc, is_date_only, start_utc, end_utc, timezone.utc):
-            continue
-        cves = extract_cves(f"{guid} {title}")
-        items.append(
-            {
-                "cve_id": cves[0] if cves else None,
-                "title": clean_text(title, 200),
-                "description": clean_text(desc, 260),
-                "link": link or (f"https://msrc.microsoft.com/update-guide/vulnerability/{cves[0]}" if cves else ""),
-                "published_utc": dt_utc.isoformat() if dt_utc else "",
-            }
-        )
-    return items
+            t, txt = c.tag.rsplit("}", 1)[-1], (c.text or "").strip()
+            if t == "title" and not title:
+                title = txt
+            elif t == "link":
+                cand = (c.attrib.get("href") or "").strip() or txt
+                if cand and (not link or c.attrib.get("rel", "alternate") == "alternate"):
+                    link = urllib.parse.urljoin(url, cand).replace("http://chromereleases.googleblog.com/", "https://chromereleases.googleblog.com/")
+            elif t in ("description", "summary", "content") and (not summary or t != "content"):
+                summary = txt
+            elif t in ("issued", "pubDate", "published", "date") and (not pub or t == "issued"):
+                pub = txt
+            elif t in ("updated", "modified") and not upd:
+                upd = txt
 
-
-def fetch_generic_feed(feed: dict[str, Any], start_utc: datetime, end_utc: datetime, timeout: int) -> list[dict[str, Any]]:
-    raw = http_get(feed["url"], timeout=timeout, retries=1)
-    text = raw.decode("utf-8-sig", errors="replace")
-    root = ET.fromstring(text)
-
-    default_tz: ZoneInfo | timezone = (
-        ZoneInfo(feed["date_only_tz"]) if feed.get("date_only_tz") else timezone.utc
-    )
-
-    items: list[dict[str, Any]] = []
-    for el in root.iter():
-        etag = local_tag(el.tag)
-        if etag not in ("item", "entry"):
-            continue
-        title = ""
-        link = ""
-        summary = ""
-        published_raw = ""
-        updated_raw = ""
-        categories: list[str] = []
-
-        for c in el:
-            ctag = local_tag(c.tag)
-            ctxt = (c.text or "").strip()
-            if ctag == "title" and not title:
-                title = ctxt
-            elif ctag == "link":
-                href = (c.attrib.get("href") or "").strip()
-                rel = (c.attrib.get("rel") or "alternate").strip()
-                candidate = href or ctxt
-                if candidate and (not link or rel == "alternate"):
-                    link = urllib.parse.urljoin(feed["base_url"], candidate)
-            elif ctag in ("description", "summary", "content"):
-                if not summary or ctag in ("description", "summary"):
-                    summary = ctxt
-            elif ctag in ("pubDate", "published", "issued", "date") and not published_raw:
-                published_raw = ctxt
-            elif ctag in ("updated", "modified") and not updated_raw:
-                updated_raw = ctxt
-            elif ctag == "category":
-                term = (c.attrib.get("term") or ctxt).strip()
-                if term and term not in categories:
-                    categories.append(term)
-
-        raw_ts = published_raw or updated_raw
-        dt_utc, is_date_only = parse_timestamp(raw_ts, default_tz)
-        if feed.get("date_only_tz") and dt_utc is not None:
-            local_dt = dt_utc.astimezone(default_tz)
-            if local_dt.hour == 0 and local_dt.minute == 0 and local_dt.second == 0:
-                is_date_only = True
-
-        if not in_window(dt_utc, is_date_only, start_utc, end_utc, default_tz):
+        dt_utc, d_only = parse_ts(pub or upd, tz)
+        if tz_name and dt_utc and dt_utc.astimezone(tz).time() == dtime(0, 0):
+            d_only = True
+        if not in_window(dt_utc, d_only, start_utc, end_utc, tz):
             continue
 
-        clean_title = clean_text(title, 220)
-        clean_summary = clean_text(summary, 320)
-        cves = extract_cves(f"{clean_title} {clean_summary}")
-
-        if feed.get("security_filter"):
-            combined_low = f"{clean_title} {clean_summary}".lower()
-            if not cves and "security" not in combined_low and "vulnerability" not in combined_low:
-                continue
-
-        items.append(
-            {
-                "source_id": feed["id"],
-                "source_name": feed["name"],
-                "category": feed["category"],
-                "is_cert_alert": bool(feed.get("is_cert_alert")),
-                "title": clean_title,
-                "summary": clean_summary,
-                "url": link,
-                "published_utc": dt_utc.isoformat() if dt_utc else "",
-                "date_only": is_date_only,
-                "categories": categories[:4],
-                "cves": cves,
-            }
-        )
-
-    items.sort(key=lambda x: x["published_utc"], reverse=True)
-    return items
+        raw_full = f"{clean(title, 0)} {clean(summary, 0)}"
+        cves = find_cves(raw_full)
+        t_clean, s_clean = clean(title, 220), clean(summary, 300)
+        if kind == "chrome" and not cves and not any(w in raw_full.lower() for w in ("security", "vulnerability")):
+            continue
+        out.append({
+            "kind": kind,
+            "source_name": name,
+            "is_cert_alert": is_cert,
+            "title": t_clean,
+            "summary": s_clean,
+            "url": link,
+            "published_utc": dt_utc.isoformat() if dt_utc else "",
+            "date_only": d_only,
+            "cves": cves,
+        })
+    return out
 
 
-def matches_keywords(record_text: str, keywords: list[str]) -> bool:
-    if not keywords:
-        return True
-    hay = record_text.lower()
-    return any(kw.lower() in hay for kw in keywords)
+def upsert_cve(store: dict[str, dict[str, Any]], key: str, **kw: Any) -> None:
+    rec = store.setdefault(key, {
+        "id": key, "published_utc": "", "source": "", "cvss": None, "title": "",
+        "description": "", "targets": [], "ecosystems": [], "patched": [], "urls": [], "in_kev": False,
+    })
+    for field in ("published_utc", "source", "title", "description"):
+        if kw.get(field) and not rec[field]:
+            rec[field] = kw[field]
+    if (nc := kw.get("cvss")) and (rec["cvss"] is None or nc["score"] > rec["cvss"]["score"]):
+        rec["cvss"] = nc
+    for lfield in ("targets", "ecosystems", "patched"):
+        for val in kw.get(lfield) or []:
+            if val and val not in rec[lfield]:
+                rec[lfield].append(val)
+    if kw.get("prepend_urls"):
+        rec["urls"] = list(dict.fromkeys([*kw["prepend_urls"], *rec["urls"]]))
+    for u in kw.get("urls") or []:
+        if u and u not in rec["urls"]:
+            rec["urls"].append(u)
+    rec["in_kev"] = rec["in_kev"] or bool(kw.get("in_kev"))
 
 
-def infer_vendor_bucket(cve: dict[str, Any]) -> str:
-    if cve.get("ecosystems"):
-        return f"OSS ({'/'.join(cve['ecosystems'][:2])})"
-    if cve.get("products"):
-        first = cve["products"][0]
-        return first.split()[0] if first else "Other"
-    src = (cve.get("source_identifier") or "").lower()
-    if "@" in src:
-        domain = src.split("@", 1)[1]
-        parts = domain.split(".")
+def bucket_name(rec: dict[str, Any]) -> str:
+    if rec["ecosystems"]:
+        return "/".join(rec["ecosystems"][:2])
+    if rec["targets"]:
+        return rec["targets"][0].split()[0]
+    if "@" in (src := rec["source"].lower()):
+        parts = src.split("@", 1)[1].split(".")
         if len(parts) >= 2:
             return parts[-2]
-    desc = (cve.get("description") or "")
-    m = re.match(r"^(?:In\s+)?([A-Z][A-Za-z0-9._+-]+(?:\s+[A-Z][A-Za-z0-9._+-]+)?)", desc)
-    if m:
-        return m.group(1)
-    return "Other"
+    m = re.match(r"^(?:In\s+)?([A-Z][A-Za-z0-9._+-]+)", rec["description"])
+    return m.group(1) if m else "Other"
 
 
 def build_digest(args: argparse.Namespace) -> dict[str, Any]:
     tz = ZoneInfo(args.tz)
-    now_utc = datetime.now(timezone.utc)
-
+    now = datetime.now(timezone.utc)
     if args.date:
-        target_date = date.fromisoformat(args.date)
-        start_local = datetime.combine(target_date, dtime(0, 0, 0), tzinfo=tz)
-        end_local = datetime.combine(target_date, dtime(23, 59, 59), tzinfo=tz)
-        if end_local.astimezone(timezone.utc) > now_utc and target_date == now_utc.astimezone(tz).date():
-            end_local = now_utc.astimezone(tz)
-        start_utc = start_local.astimezone(timezone.utc)
-        end_utc = end_local.astimezone(timezone.utc)
-        window_mode = f"date:{args.date}"
+        d = date.fromisoformat(args.date)
+        s_loc = datetime.combine(d, dtime(0, 0), tzinfo=tz)
+        e_loc = min(datetime.combine(d, dtime(23, 59, 59), tzinfo=tz), now.astimezone(tz)) if d == now.astimezone(tz).date() else datetime.combine(d, dtime(23, 59, 59), tzinfo=tz)
+        start_utc, end_utc = s_loc.astimezone(timezone.utc), e_loc.astimezone(timezone.utc)
     else:
-        end_utc = now_utc
-        start_utc = end_utc - timedelta(hours=args.hours)
-        window_mode = f"last_{args.hours}h"
+        start_utc, end_utc = now - timedelta(hours=args.hours), now
 
-    errors: list[dict[str, str]] = []
-    nvd_data: dict[str, Any] = {"total_published": 0, "fetched_non_rejected": 0, "items": []}
-    kev_data: dict[str, Any] = {"all_kev": {}, "added_in_window": []}
-    ghsa_items: list[dict[str, Any]] = []
-    jvndb_items: list[dict[str, Any]] = []
-    msrc_items: list[dict[str, Any]] = []
-    feed_items: list[dict[str, Any]] = []
+    nvd_total, nvd_items, ghsa_items, news_items, errors = 0, [], [], [], []
+    kev_all: set[str] = set()
+    kev_added: list[dict[str, Any]] = []
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=10) as pool:
-        future_map: dict[concurrent.futures.Future[Any], str] = {
+        futs: dict[concurrent.futures.Future[Any], str] = {
             pool.submit(fetch_nvd, start_utc, end_utc, args.timeout): "NVD API 2.0",
-            pool.submit(fetch_cisa_kev, start_utc, end_utc, args.timeout): "CISA KEV",
+            pool.submit(fetch_kev, start_utc, end_utc, args.timeout): "CISA KEV",
             pool.submit(fetch_ghsa, start_utc, end_utc, args.timeout): "GitHub Security Advisories",
-            pool.submit(fetch_jvndb, start_utc, end_utc, args.timeout): "JVN iPedia",
-            pool.submit(fetch_msrc_rss, start_utc, end_utc, args.timeout): "MSRC Update Guide RSS",
+            **{pool.submit(fetch_xml_feed, s, start_utc, end_utc, args.timeout): s[1] for s in XML_FEEDS},
         }
-        for feed in OFFICIAL_FEEDS:
-            future_map[pool.submit(fetch_generic_feed, feed, start_utc, end_utc, args.timeout)] = feed["name"]
-
-        for fut, label in future_map.items():
+        for fut, label in futs.items():
             try:
                 res = fut.result()
                 if label == "NVD API 2.0":
-                    nvd_data = res
+                    nvd_total, nvd_items = res
                 elif label == "CISA KEV":
-                    kev_data = res
+                    kev_all, kev_added = res
                 elif label == "GitHub Security Advisories":
                     ghsa_items = res
-                elif label == "JVN iPedia":
-                    jvndb_items = res
-                elif label == "MSRC Update Guide RSS":
-                    msrc_items = res
                 else:
-                    feed_items.extend(res)
+                    news_items.extend(res)
             except Exception as exc:
                 errors.append({"source": label, "error": str(exc)})
 
-    all_kev: dict[str, dict[str, Any]] = kev_data.get("all_kev") or {}
+    cert_cves = {cid for n in news_items if n["is_cert_alert"] for cid in n["cves"]}
+    cves: dict[str, dict[str, Any]] = {}
 
-    # Map CERT/official news alerts mentioning CVE IDs.
-    cve_alerts: dict[str, list[dict[str, str]]] = {}
-    for item in feed_items:
-        for cid in item.get("cves") or []:
-            cve_alerts.setdefault(cid, []).append(
-                {
-                    "source": item["source_name"],
-                    "title": item["title"],
-                    "url": item["url"],
-                    "is_cert_alert": item["is_cert_alert"],
-                }
-            )
-
-    msrc_by_cve: dict[str, dict[str, Any]] = {}
-    for m in msrc_items:
-        if m.get("cve_id"):
-            msrc_by_cve[m["cve_id"]] = m
-
-    merged_cves: dict[str, dict[str, Any]] = {}
-
-    for item in nvd_data.get("items") or []:
-        cid = item["cve_id"]
-        best = item.get("best_cvss")
-        merged_cves[cid] = {
-            "id": cid,
-            "cve_id": cid,
-            "published_utc": item["published_utc"],
-            "vuln_status": item["vuln_status"],
-            "source_identifier": item["source_identifier"],
-            "score": best["score"] if best else None,
-            "severity": best["severity"] if best else "UNSCORED",
-            "cvss_version": best["version"] if best else "",
-            "cvss_role": best["role"] if best else "",
-            "vector": best["vector"] if best else "",
-            "nvd_primary_cvss": item.get("nvd_primary_cvss"),
-            "title": "",
-            "description": item["description"],
-            "description_ja": "",
-            "products": list(item.get("products") or []),
-            "packages": [],
-            "ecosystems": [],
-            "patched_versions": [],
-            "cwes": list(item.get("cwes") or []),
-            "official_urls": [item["nvd_url"], item["cve_org_url"]],
-            "advisory_urls": [r["url"] for r in (item.get("references") or [])],
-            "in_kev": cid in all_kev or bool(item.get("cisa_exploit_add")),
-            "kev_info": all_kev.get(cid),
-            "cert_alerts": cve_alerts.get(cid, []),
-        }
-
+    for it in nvd_items:
+        upsert_cve(cves, it["id"], published_utc=it["published_utc"], source=it["source"], cvss=it["cvss"], description=it["description"], targets=it["targets"], urls=it["urls"], in_kev=it["in_kev"] or it["id"] in kev_all)
     for adv in ghsa_items:
-        key = adv["cve_id"] or adv["ghsa_id"]
-        rec = merged_cves.get(key)
-        if rec is None:
-            rec = {
-                "id": key,
-                "cve_id": adv["cve_id"],
-                "published_utc": adv["published_utc"],
-                "vuln_status": "GHSA Reviewed",
-                "source_identifier": "GitHub Advisory Database",
-                "score": adv["score"],
-                "severity": adv["severity"],
-                "cvss_version": adv["cvss_version"],
-                "cvss_role": "GHSA",
-                "vector": adv["vector"],
-                "nvd_primary_cvss": None,
-                "title": adv["summary"],
-                "description": adv["description"] or adv["summary"],
-                "description_ja": "",
-                "products": [],
-                "packages": list(adv["packages"]),
-                "ecosystems": list(adv["ecosystems"]),
-                "patched_versions": list(adv["patched_versions"]),
-                "cwes": [],
-                "official_urls": (
-                    [
-                        adv["html_url"],
-                        f"https://nvd.nist.gov/vuln/detail/{adv['cve_id']}",
-                    ]
-                    if adv["cve_id"]
-                    else [adv["html_url"]]
-                ),
-                "advisory_urls": list(adv["references"]),
-                "in_kev": bool(adv["cve_id"] and adv["cve_id"] in all_kev),
-                "kev_info": all_kev.get(adv["cve_id"]) if adv["cve_id"] else None,
-                "cert_alerts": cve_alerts.get(adv["cve_id"], []) if adv["cve_id"] else [],
-            }
-            merged_cves[key] = rec
-        else:
-            if not rec["title"] and adv["summary"]:
-                rec["title"] = adv["summary"]
-            if rec["score"] is None or adv["score"] > rec["score"]:
-                rec["score"] = adv["score"]
-                rec["severity"] = adv["severity"]
-                rec["cvss_version"] = adv["cvss_version"]
-                rec["cvss_role"] = "GHSA"
-                rec["vector"] = adv["vector"]
-            if adv["html_url"] not in rec["official_urls"]:
-                rec["official_urls"].insert(0, adv["html_url"])
-            for p in adv["packages"]:
-                if p not in rec["packages"]:
-                    rec["packages"].append(p)
-            for e in adv["ecosystems"]:
-                if e not in rec["ecosystems"]:
-                    rec["ecosystems"].append(e)
-            for pv in adv["patched_versions"]:
-                if pv not in rec["patched_versions"]:
-                    rec["patched_versions"].append(pv)
+        upsert_cve(cves, adv["id"], published_utc=adv["published_utc"], source=adv["source"], cvss=adv["cvss"], title=adv["title"], description=adv["description"], targets=adv["targets"], ecosystems=adv["ecosystems"], patched=adv["patched"], prepend_urls=adv["urls"][:1], urls=adv["urls"][1:], in_kev=adv["id"] in kev_all)
 
-    for jv in jvndb_items:
-        jcvss = jv.get("cvss")
-        target_keys = jv["cves"] or ([jv["jvndb_id"]] if jv["jvndb_id"] else [])
-        for key in target_keys:
-            rec = merged_cves.get(key)
-            if rec is None:
-                if not jcvss or jcvss["score"] < args.min_cvss:
-                    continue
-                is_cve = key.startswith("CVE-")
-                rec = {
-                    "id": key,
-                    "cve_id": key if is_cve else None,
-                    "published_utc": jv["published_utc"],
-                    "vuln_status": "JVN iPedia",
-                    "source_identifier": "JVN iPedia",
-                    "score": jcvss["score"],
-                    "severity": jcvss["severity"],
-                    "cvss_version": jcvss["version"],
-                    "cvss_role": "JVN iPedia",
-                    "vector": jcvss["vector"],
-                    "nvd_primary_cvss": None,
-                    "title": jv["title"],
-                    "description": jv["description"],
-                    "description_ja": jv["description"],
-                    "products": list(jv["products"]),
-                    "packages": [],
-                    "ecosystems": [],
-                    "patched_versions": [],
-                    "cwes": [],
-                    "official_urls": (
-                        [jv["link"], f"https://nvd.nist.gov/vuln/detail/{key}"]
-                        if is_cve and jv["link"]
-                        else [u for u in [jv["link"]] if u]
-                    ),
-                    "advisory_urls": [],
-                    "in_kev": is_cve and key in all_kev,
-                    "kev_info": all_kev.get(key) if is_cve else None,
-                    "cert_alerts": cve_alerts.get(key, []) if is_cve else [],
-                }
-                merged_cves[key] = rec
-            else:
-                if jv["title"] and not rec["title"]:
-                    rec["title"] = jv["title"]
-                if jv["description"] and not rec["description_ja"]:
-                    rec["description_ja"] = jv["description"]
-                if jv["link"] and jv["link"] not in rec["official_urls"]:
-                    rec["official_urls"].append(jv["link"])
-                for p in jv["products"]:
-                    if p not in rec["products"]:
-                        rec["products"].append(p)
-                if jcvss and (rec["score"] is None or jcvss["score"] > rec["score"]):
-                    rec["score"] = jcvss["score"]
-                    rec["severity"] = jcvss["severity"]
-                    rec["cvss_version"] = jcvss["version"]
-                    rec["cvss_role"] = "JVN iPedia"
+    def match_kw(text: str) -> bool:
+        return not args.keyword or any(k.lower() in text.lower() for k in args.keyword)
 
-    for cid, mitem in msrc_by_cve.items():
-        rec = merged_cves.get(cid)
-        if rec is not None:
-            if not rec["title"] and mitem["title"]:
-                rec["title"] = mitem["title"]
-            if mitem["link"] and mitem["link"] not in rec["official_urls"]:
-                rec["official_urls"].insert(0, mitem["link"])
-            if not rec["products"]:
-                rec["products"].append("Microsoft")
-
+    all_high_count = 0
     high_cves: list[dict[str, Any]] = []
-    for rec in merged_cves.values():
-        score = rec["score"]
-        qualifies = (score is not None and score >= args.min_cvss) or rec["in_kev"]
-        if not qualifies:
+    for r in cves.values():
+        if not ((r["cvss"] and r["cvss"]["score"] >= args.min_cvss) or r["in_kev"]):
             continue
-        blob = " ".join(
-            [
-                rec["id"],
-                rec["title"],
-                rec["description"],
-                rec["description_ja"],
-                " ".join(rec["products"]),
-                " ".join(rec["packages"]),
-                " ".join(rec["ecosystems"]),
-                rec["source_identifier"],
-            ]
-        )
-        if not matches_keywords(blob, args.keyword):
+        all_high_count += 1
+        blob = f"{r['id']} {r['title']} {r['description']} {' '.join(r['targets'])} {' '.join(r['ecosystems'])}"
+        if not args.all and not is_saas_relevant(blob, r["source"], r["ecosystems"]):
             continue
-        high_cves.append(rec)
+        if match_kw(f"{blob} {r['source']}"):
+            high_cves.append({**r, "has_cert_alert": r["id"] in cert_cves})
 
-    def rank_key(r: dict[str, Any]) -> tuple[Any, ...]:
-        has_cert = any(a.get("is_cert_alert") for a in r.get("cert_alerts") or [])
-        sc = r["score"] if r["score"] is not None else -1.0
-        has_named_target = bool(r["title"] or r["products"] or r["packages"])
-        is_remote_unauth = "AV:N" in (r.get("vector") or "") and "PR:N" in (r.get("vector") or "")
-        return (
-            1 if r["in_kev"] else 0,
-            1 if has_cert else 0,
-            sc,
-            1 if is_remote_unauth else 0,
-            1 if has_named_target else 0,
-            r.get("published_utc") or "",
-        )
-
-    high_cves.sort(key=rank_key, reverse=True)
-
-    kev_added = [
-        k
-        for k in (kev_data.get("added_in_window") or [])
-        if matches_keywords(
-            f"{k['cve_id']} {k['vendor']} {k['product']} {k['name']} {k['short_description']}",
-            args.keyword,
-        )
-    ]
-
-    filtered_news = [
-        item
-        for item in feed_items
-        if matches_keywords(
-            f"{item['source_name']} {item['title']} {item['summary']} {' '.join(item['cves'])}",
-            args.keyword,
-        )
-    ]
-    filtered_news.sort(
-        key=lambda x: (1 if x["is_cert_alert"] else 0, x["published_utc"]),
+    high_cves.sort(
+        key=lambda r: (
+            r["in_kev"],
+            r["has_cert_alert"],
+            bool(r["ecosystems"]),
+            r["cvss"]["score"] if r["cvss"] else -1.0,
+            "AV:N" in (r["cvss"]["vector"] if r["cvss"] else "") and "PR:N" in (r["cvss"]["vector"] if r["cvss"] else ""),
+            r["published_utc"],
+        ),
         reverse=True,
     )
 
-    filtered_msrc = [
-        m
-        for m in msrc_items
-        if matches_keywords(f"Microsoft MSRC {m['title']} {m['description']}", args.keyword)
-    ]
-
-    critical_count = sum(1 for c in high_cves if (c["score"] or 0.0) >= 9.0)
-    high_count = sum(1 for c in high_cves if 7.0 <= (c["score"] or 0.0) < 9.0)
-    bucket_counts = Counter(infer_vendor_bucket(c) for c in high_cves)
-
     if args.top <= 0 or args.keyword:
-        shown_cves = high_cves if args.top <= 0 else high_cves[: args.top]
+        shown = high_cves if args.top <= 0 else high_cves[: args.top]
     else:
-        primary_pick: list[dict[str, Any]] = []
-        deferred_pick: list[dict[str, Any]] = []
-        per_target: Counter[str] = Counter()
-        for c in high_cves:
-            has_cert = any(a.get("is_cert_alert") for a in c.get("cert_alerts") or [])
-            if c["in_kev"] or has_cert:
-                primary_pick.append(c)
-                continue
-            targets = c["packages"] or c["products"]
-            tkey = targets[0].lower() if targets else infer_vendor_bucket(c).lower()
-            if tkey != "other" and per_target[tkey] >= 2:
-                deferred_pick.append(c)
+        pri, defer, seen = [], [], Counter()
+        for r in high_cves:
+            tkey = (r["targets"][0] if r["targets"] else bucket_name(r)).lower()
+            if r["in_kev"] or r["has_cert_alert"] or tkey == "other" or seen[tkey] < 2:
+                seen[tkey] += 0 if (r["in_kev"] or r["has_cert_alert"]) else 1
+                pri.append(r)
             else:
-                per_target[tkey] += 1
-                primary_pick.append(c)
-        shown_cves = (primary_pick + deferred_pick)[: args.top]
+                defer.append(r)
+        shown = (pri + defer)[: args.top]
+
+    kev_f = [
+        k for k in kev_added
+        if (args.all or is_saas_relevant(f"{k['product']} {k['name']} {k['description']}"))
+        and match_kw(f"{k['cve_id']} {k['product']} {k['name']} {k['description']}")
+    ]
+    always_keep_news = {"aws", "gcp", "chrome", "jpcert_blog"}
+    news_f = sorted(
+        [
+            n for n in news_items
+            if (args.all or (n["kind"] in always_keep_news and not NOISE_RE.search(f"{n['title']} {n['summary']}")) or is_saas_relevant(f"{n['title']} {n['summary']}", is_news=True))
+            and match_kw(f"{n['source_name']} {n['title']} {n['summary']} {' '.join(n['cves'])}")
+        ],
+        key=lambda x: (x["is_cert_alert"], x["published_utc"]),
+        reverse=True,
+    )
+    buckets = Counter(bucket_name(c) for c in high_cves)
 
     return {
         "window": {
-            "mode": window_mode,
             "timezone": args.tz,
             "start_local": start_utc.astimezone(tz).strftime("%Y-%m-%d %H:%M %Z"),
             "end_local": end_utc.astimezone(tz).strftime("%Y-%m-%d %H:%M %Z"),
-            "start_utc": start_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "end_utc": end_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         },
-        "filters": {
-            "min_cvss": args.min_cvss,
-            "top": args.top,
-            "keywords": args.keyword,
-        },
+        "scope": "all" if args.all else "saas",
+        "min_cvss": args.min_cvss,
+        "keywords": args.keyword,
         "stats": {
-            "nvd_total_published": nvd_data.get("total_published", 0),
-            "high_or_kev_total": len(high_cves),
-            "critical_count": critical_count,
-            "high_count": high_count,
-            "kev_added_count": len(kev_added),
-            "ghsa_high_critical_count": len(ghsa_items),
-            "official_news_count": len(filtered_news),
-            "msrc_updates_count": len(filtered_msrc),
-            "top_sources_or_vendors": [
-                {"name": name, "count": cnt} for name, cnt in bucket_counts.most_common(8)
-            ],
+            "nvd_total": nvd_total,
+            "global_high_total": all_high_count,
+            "saas_high_total": len(high_cves),
+            "critical": sum(1 for c in high_cves if c["cvss"] and c["cvss"]["score"] >= 9.0),
+            "high": sum(1 for c in high_cves if c["cvss"] and 7.0 <= c["cvss"]["score"] < 9.0),
+            "kev_added": len(kev_f),
+            "news": len(news_f),
+            "breakdown": [{"name": k, "count": v} for k, v in buckets.most_common(8)],
         },
-        "kev_added": kev_added,
-        "high_cves": shown_cves,
-        "advisories_and_news": filtered_news,
-        "msrc_rollup": {
-            "count": len(filtered_msrc),
-            "guide_url": "https://msrc.microsoft.com/update-guide/",
-            "sample": filtered_msrc[:5],
-        },
+        "kev_added": kev_f,
+        "high_cves": shown,
+        "news": news_f,
         "errors": errors,
     }
 
 
-def format_local_time(iso_utc: str, tz: ZoneInfo, date_only: bool = False) -> str:
-    if not iso_utc:
-        return "日時不明"
-    dt, _ = parse_timestamp(iso_utc, timezone.utc)
-    if not dt:
-        return iso_utc
-    local = dt.astimezone(tz)
-    return local.strftime("%Y-%m-%d") if date_only else local.strftime("%Y-%m-%d %H:%M")
+def fmt_time(iso_utc: str, tz: ZoneInfo, date_only: bool = False) -> str:
+    dt, _ = parse_ts(iso_utc, timezone.utc)
+    return dt.astimezone(tz).strftime("%Y-%m-%d" if date_only else "%Y-%m-%d %H:%M") if dt else (iso_utc or "日時不明")
 
 
-def render_markdown(digest: dict[str, Any]) -> str:
-    tz = ZoneInfo(digest["window"]["timezone"])
-    w = digest["window"]
-    st = digest["stats"]
-    lines: list[str] = []
+def render_md(d: dict[str, Any]) -> str:
+    tz, w, st = ZoneInfo(d["window"]["timezone"]), d["window"], d["stats"]
+    scope_lbl = "全領域" if d["scope"] == "all" else "SaaSエンジニア向け抽出"
+    out = [
+        f"# セキュリティダイジェスト（{w['start_local']} 〜 {w['end_local']} / {scope_lbl}）\n",
+        "## 集計サマリー",
+        f"- SaaS関連 高深刻度CVE（CVSS >= {d['min_cvss']} または KEV）: **{st['saas_high_total']}件**（Critical: {st['critical']}件, High: {st['high']}件 / 全体 {st['global_high_total']}件中）",
+        f"- SaaS関連 CISA KEV 新規追加: **{st['kev_added']}件** / 公式セキュリティ情報: **{st['news']}件**",
+    ]
+    if st["breakdown"]:
+        out.append("- 主な技術領域・出典: " + ", ".join(f"{b['name']} ({b['count']}件)" for b in st["breakdown"]))
+    if d["keywords"]:
+        out.append(f"- キーワード絞り込み: {', '.join(d['keywords'])}")
 
-    lines.append(f"# セキュリティダイジェスト収集結果（{w['start_local']} 〜 {w['end_local']}）")
-    lines.append("")
-    lines.append("## 集計サマリー")
-    lines.append(
-        f"- NVD公開総数: {st['nvd_total_published']}件 / "
-        f"高深刻度（CVSS >= {digest['filters']['min_cvss']} または KEV該当）: **{st['high_or_kev_total']}件** "
-        f"（Critical: {st['critical_count']}件, High: {st['high_count']}件）"
-    )
-    lines.append(
-        f"- CISA KEV 新規追加: **{st['kev_added_count']}件** / "
-        f"GitHub Advisory (Critical/High): {st['ghsa_high_critical_count']}件 / "
-        f"公的機関・ベンダー公式情報: {st['official_news_count']}件"
-    )
-    if st["top_sources_or_vendors"]:
-        breakdown = ", ".join(f"{b['name']} ({b['count']}件)" for b in st["top_sources_or_vendors"])
-        lines.append(f"- 主な内訳: {breakdown}")
-    if digest["filters"]["keywords"]:
-        lines.append(f"- キーワード絞り込み: {', '.join(digest['filters']['keywords'])}")
-    lines.append("")
+    out.append("\n## 1. CISA KEV（悪用確認済み脆弱性）新規追加")
+    if not d["kev_added"]:
+        out.append("- 対象期間内の該当追加はありません。")
+    for k in d["kev_added"]:
+        rw = f" / ランサムウェア悪用: {k['ransomware']}" if k["ransomware"] and k["ransomware"] != "Unknown" else ""
+        out.extend([
+            f"- **{k['cve_id']}** — {k['product']}: {k['name']}（CISA追加日: {k['date_added']}, 対応期限: {k['due_date']}{rw}）",
+            f"  - 概要: {k['description']}",
+            f"  - 推奨対応: {k['action']}",
+            f"  - 公式URL: {' | '.join(k['urls'])}",
+        ])
 
-    lines.append("## 1. CISA KEV（悪用確認済み脆弱性）新規追加")
-    if not digest["kev_added"]:
-        lines.append("- 対象期間内の新規追加はありません。")
-    else:
-        for k in digest["kev_added"]:
-            ransom = (
-                f" / ランサムウェア悪用: {k['ransomware_use']}"
-                if k["ransomware_use"] and k["ransomware_use"] != "Unknown"
-                else ""
-            )
-            lines.append(
-                f"- **{k['cve_id']}** — {k['vendor']} {k['product']}: {k['name']} "
-                f"（CISA追加日: {k['date_added']}, 対応期限: {k['due_date']}{ransom}）"
-            )
-            lines.append(f"  - 概要: {k['short_description']}")
-            lines.append(f"  - 推奨対応: {k['required_action']}")
-            kev_urls = list(dict.fromkeys([*k.get("note_urls", []), k["nvd_url"], k["kev_catalog_url"]]))
-            lines.append(f"  - 公式URL: {' | '.join(kev_urls[:4])}")
-    lines.append("")
+    out.append(f"\n## 2. 高深刻度CVE（上位 {len(d['high_cves'])} / SaaS関連 {st['saas_high_total']} 件）")
+    if not d["high_cves"]:
+        out.append("- 条件に一致する高深刻度CVEはありません。")
+    for c in d["high_cves"]:
+        cv = c["cvss"]
+        sc_txt = f"{cv['score']:.1f} {cv['severity']} (CVSS v{cv['version']}, {cv['role']})" if cv else "スコア未付与"
+        badges = [b for b, ok in (("CISA KEV（悪用確認済み）", c["in_kev"]), ("公式注意喚起あり", c["has_cert_alert"])) if ok]
+        b_txt = f" [{', '.join(badges)}]" if badges else ""
+        t_txt = f" — 対象: {', '.join(c['targets'][:3])}" if c["targets"] else ""
+        ti_txt = f" — {c['title']}" if c["title"] else ""
+        out.append(f"- **{c['id']}** | **{sc_txt}**{b_txt}{t_txt}{ti_txt}（公開: {fmt_time(c['published_utc'], tz)}）")
+        if c["description"]:
+            out.append(f"  - 概要: {c['description']}")
+        if c["patched"]:
+            out.append(f"  - 修正バージョン: {', '.join(c['patched'])}")
+        out.append(f"  - 公式URL: {' | '.join(c['urls'][:4])}")
 
-    shown = len(digest["high_cves"])
-    total = st["high_or_kev_total"]
-    lines.append(f"## 2. 高深刻度CVE（上位 {shown} / 全 {total} 件）")
-    if not digest["high_cves"]:
-        lines.append("- 条件に一致する高深刻度CVEはありません。")
-    else:
-        for c in digest["high_cves"]:
-            score_txt = (
-                f"{c['score']:.1f} {c['severity']} (CVSS v{c['cvss_version']}, {c['cvss_role']})"
-                if c["score"] is not None
-                else "スコア未付与"
-            )
-            badges: list[str] = []
-            if c["in_kev"]:
-                badges.append("CISA KEV（悪用確認済み）")
-            if any(a.get("is_cert_alert") for a in c.get("cert_alerts") or []):
-                badges.append("公的機関注意喚起あり")
-            badge_str = f" [{', '.join(badges)}]" if badges else ""
+    out.append("\n## 3. 公的機関・クラウド・ベンダー公式セキュリティニュース")
+    if not d["news"]:
+        out.append("- 対象期間内の該当ニュースはありません。")
+    for n in d["news"]:
+        c_note = f"（関連: {', '.join(n['cves'][:4])}）" if n["cves"] else ""
+        out.append(f"- [{fmt_time(n['published_utc'], tz, n['date_only'])}] **[{n['source_name']}]** {n['title']}{c_note}")
+        if n["summary"]:
+            out.append(f"  - 要旨: {n['summary']}")
+        out.append(f"  - 公式URL: {n['url']}")
 
-            targets = c["packages"] or c["products"]
-            target_str = f" — 対象: {', '.join(targets[:3])}" if targets else ""
-            title_str = f" — {c['title']}" if c["title"] else ""
-            pub_str = format_local_time(c["published_utc"], tz)
-
-            lines.append(f"- **{c['id']}** | **{score_str_clean(score_txt)}**{badge_str}{target_str}{title_str}（公開: {pub_str}）")
-            body = c["description_ja"] or c["description"]
-            if body:
-                lines.append(f"  - 概要: {body}")
-            if c["patched_versions"]:
-                lines.append(f"  - 修正バージョン(GHSA): {', '.join(c['patched_versions'])}")
-            urls = list(dict.fromkeys(c["official_urls"] + c["advisory_urls"][:2]))
-            lines.append(f"  - 公式URL: {' | '.join(urls[:4])}")
-    lines.append("")
-
-    lines.append("## 3. 公的機関・ベンダー公式セキュリティニュース")
-    if not digest["advisories_and_news"] and not digest["msrc_rollup"]["count"]:
-        lines.append("- 対象期間内の該当フィード更新はありません。")
-    else:
-        for n in digest["advisories_and_news"]:
-            pub_str = format_local_time(n["published_utc"], tz, date_only=n.get("date_only", False))
-            cve_note = f"（関連: {', '.join(n['cves'][:4])}）" if n["cves"] else ""
-            lines.append(f"- [{pub_str}] **[{n['source_name']}]** {n['title']}{cve_note}")
-            if n["summary"]:
-                lines.append(f"  - 要旨: {n['summary']}")
-            lines.append(f"  - 公式URL: {n['url']}")
-        if digest["msrc_rollup"]["count"] > 0:
-            mr = digest["msrc_rollup"]
-            sample_ids = ", ".join(
-                m["cve_id"] or m["title"][:30] for m in mr["sample"]
-            )
-            lines.append(
-                f"- **[MSRC Security Update Guide]** 対象期間内に Microsoft セキュリティ更新 {mr['count']}件 "
-                f"（例: {sample_ids}） — 公式一覧: {mr['guide_url']}"
-            )
-    lines.append("")
-
-    if digest["errors"]:
-        lines.append("## 取得エラー・未確認ソース")
-        for err in digest["errors"]:
-            lines.append(f"- {err['source']}: {err['error']}")
-        lines.append("")
-
-    return "\n".join(lines)
-
-
-def score_str_clean(text: str) -> str:
-    return WS_RE.sub(" ", text).strip()
-
-
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Collect daily high-severity CVEs, CISA KEV additions, and official security advisories."
-    )
-    group = parser.add_mutually_exclusive_group()
-    group.add_argument("--date", help="Target calendar date in YYYY-MM-DD (evaluated in --tz).")
-    group.add_argument("--hours", type=float, default=24.0, help="Lookback window in hours (default: 24).")
-    parser.add_argument("--tz", default="Asia/Tokyo", help="IANA timezone name (default: Asia/Tokyo).")
-    parser.add_argument("--min-cvss", type=float, default=7.0, help="Minimum CVSS base score (default: 7.0).")
-    parser.add_argument("--top", type=int, default=20, help="Max high-severity CVEs to return (0 for all, default: 20).")
-    parser.add_argument(
-        "--keyword",
-        action="append",
-        default=[],
-        help="Optional case-insensitive filter keyword (repeatable).",
-    )
-    parser.add_argument("--timeout", type=int, default=20, help="Per-request HTTP timeout in seconds (default: 20).")
-    parser.add_argument("--json", action="store_true", help="Output structured JSON instead of Markdown.")
-    return parser.parse_args(argv)
+    if d["errors"]:
+        out.append("\n## 取得エラー・未確認ソース")
+        out.extend(f"- {e['source']}: {e['error']}" for e in d["errors"])
+    return "\n".join(out) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+    p = argparse.ArgumentParser(description="Collect SaaS-relevant high-severity CVEs, CISA KEV additions, and official security news.")
+    g = p.add_mutually_exclusive_group()
+    g.add_argument("--date", help="Target calendar date in YYYY-MM-DD (evaluated in --tz).")
+    g.add_argument("--hours", type=float, default=24.0, help="Lookback window in hours (default: 24).")
+    p.add_argument("--tz", default="Asia/Tokyo", help="IANA timezone name (default: Asia/Tokyo).")
+    p.add_argument("--min-cvss", type=float, default=7.0, help="Minimum CVSS base score (default: 7.0).")
+    p.add_argument("--top", type=int, default=15, help="Max high-severity CVEs to return (0 for all, default: 15).")
+    p.add_argument("--keyword", action="append", default=[], help="Case-insensitive filter keyword (repeatable).")
+    p.add_argument("--all", action="store_true", help="Disable SaaS-engineer scope filtering and include all domains.")
+    p.add_argument("--timeout", type=int, default=20, help="Per-request HTTP timeout in seconds (default: 20).")
+    p.add_argument("--json", action="store_true", help="Output structured JSON instead of Markdown.")
+    args = p.parse_args(argv)
     try:
         ZoneInfo(args.tz)
-    except Exception as exc:
-        print(f"Invalid timezone '{args.tz}': {exc}", file=sys.stderr)
-        return 2
-    if args.date:
-        try:
+        if args.date:
             date.fromisoformat(args.date)
-        except ValueError as exc:
-            print(f"Invalid --date '{args.date}' (expected YYYY-MM-DD): {exc}", file=sys.stderr)
-            return 2
-
+    except Exception as exc:
+        print(f"Invalid argument: {exc}", file=sys.stderr)
+        return 2
     digest = build_digest(args)
-    if args.json:
-        print(json.dumps(digest, ensure_ascii=False, indent=2))
-    else:
-        print(render_markdown(digest))
+    print(json.dumps(digest, ensure_ascii=False, indent=2) if args.json else render_md(digest), end="" if not args.json else "\n")
     return 0
 
 

@@ -1,4 +1,4 @@
 interface:
-  display_name: "日次セキュリティ・高深刻度CVE要約"
-  short_description: "当日の高深刻度CVE・悪用確認済み脆弱性と公式セキュリティ情報を要約する"
+  display_name: "SaaSエンジニア向けセキュリティ要約"
+  short_description: "当日の高深刻度CVEと公式セキュリティ情報をSaaS開発者向けに絞って要約する"
   default_prompt: "$security-digest を使って、今日の高深刻度CVEと主要なセキュリティニュースを公式情報ベースでまとめてください。"

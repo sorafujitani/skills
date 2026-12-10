@@ -1,55 +1,42 @@
 ---
 name: security-digest
-description: "指定日（既定は直近24時間・当日）の高深刻度CVE・悪用確認済み脆弱性（KEV）と主要なセキュリティニュースを、NVD・CISA・JPCERT/CC・IPA・JVN・ベンダー公式アドバイザリなどの一次情報から収集して要約する。「今日のCVEが高いものやセキュリティニュースをまとめて」「本日の重要な脆弱性情報は？」といった日次・直近のセキュリティ動向の収集依頼で使う。個別リポジトリのコード脆弱性診断や依存関係アップデート作業には使わない。"
+description: "指定日（既定は直近24時間・当日）の高深刻度CVE・悪用確認済み脆弱性（KEV）とセキュリティニュースから、SaaS企業のソフトウェアエンジニアに関係する情報をNVD・GHSA・CISA・JPCERT/CC・クラウド公式等の一次情報で収集・要約する。「今日のCVEやセキュリティニュースをまとめて」「本日の重要な脆弱性は？」といった依頼で使う。個別リポジトリのコード診断や依存更新作業には使わない。"
 ---
 
 # Security Digest
 
-その日の高深刻度CVE（CVSS 7.0以上、特に9.0以上のCriticalや悪用確認済み脆弱性）と主要なセキュリティニュースを、公的機関・ベンダーの公式一次情報に基づいて日本語でまとめる。
+SaaS企業のソフトウェアエンジニア向けに、その日の高深刻度CVE（CVSS 7.0以上、特に Critical や悪用確認済み脆弱性）と主要なセキュリティニュースを、公式一次情報に基づいて日本語でまとめる。
+
+## 対象スコープ（SaaSエンジニア向け）
+
+- **含める対象**：OSSパッケージ・言語ランタイム・Webフレームワーク（npm / Node.js / TS、PyPI / Python、Go、Rust、Ruby / Rails、Java、PHP、.NET 等）、クラウド（AWS / GCP / Cloudflare / Azure / Vercel 等）、コンテナ・OS・インフラ（Linux Kernel、Docker、Kubernetes、Terraform、Nginx / Envoy / Apache、OpenSSL / OpenSSH / Git / curl 等）、DB・ミドルウェア（PostgreSQL / MySQL / Redis / Kafka 等）、CI/CD・開発ツール・AI開発基盤（GitHub / Actions、GitLab、認証・OAuth/OIDC/JWT、エディタ・MCP・エージェント基盤）、ブラウザ・macOSの重大脆弱性、開発者向けサプライチェーン攻撃・認証情報漏えい事案。
+- **除外する対象**（明示指定がない限り載せない）：WordPressプラグイン・テーマ、工場・産業用制御機器（ICS / PLC / SCADA）、家庭用ルーター・IoT・プリンタ・家電、個人向けPC/タブレットのBIOS・ドライバ、SaaS開発・運用と無関係なデスクトップソフト（Acrobat等）やローカルCMS。
 
 ## 一次情報の原則
 
-- **根拠URLは公式一次情報のみを引用する**：公的DB・CERT・政府機関（NVD、CVE.org、CISA、JPCERT/CC、IPA、JVN / JVN iPedia、NCSC-UK、NISC等）および開発元・当事者組織の公式セキュリティアドバイザリ・公式発表（GitHub Security Advisories、MSRC、Apple、Google、AWS、各製品PSIRT、被害組織の公式リリース等）を参照する。
-- **二次メディア単体を根拠にしない**：セキュリティ系ニュースサイトやSNSは話題の探索手がかりに留め、必ず一次発表ページを開いて影響範囲・修正状況・公表日を確認し、公式URLを貼る。公式発表が存在しない未確認情報は含めない（個別に質問された場合のみ「公式発表未確認」と明記する）。
-- **事実の状態を区別する**：
-  - 悪用状況：`悪用確認済み（CISA KEV / 公的機関の注意喚起）` / `PoC公開` / `悪用報告なし・未確認` を混同しない。
-  - スコアの出典：公開直後のCVEはNVDが未解析（`Awaiting Analysis`）でCNA/ADP付与スコアのみの場合が多い。`NVD` と `CNA/ADP`（または `GHSA` / `JVN iPedia`）の別を明記する。
-  - 対策状況：`修正版公開済み` と `緩和策のみ・未修正` を区別する。
+- **引用URLは公式一次情報のみ**：NVD、CVE.org、GitHub Advisory Database（GHSA）、OSV、CISA、JPCERT/CC、IPA、JVN、クラウド・開発元公式アドバイザリ（AWS / GCP / Apple / Chrome / MSRC 等）、または当事者組織の公式発表だけを根拠URLとして貼る。二次メディアやSNSは話題の発見に留め、必ず一次発表ページまで遡って確認する。公式発表がない噂は載せない。
+- **状態の区別**：悪用状況（`悪用確認済み` / `PoC公開` / `悪用未確認`）、CVSS採点元（`NVD` / `CNA/ADP`・`GHSA`）、対策状況（`修正版あり` / `緩和策のみ・未修正`）を区別する。
 
-## 収集手順
+## 調べ方
 
-1. **公式フィードの一括収集**
-   同梱スクリプトで NVD API 2.0（CVSS v4.0 / v3.1 / v3.0 の NVD・CNA 両スコア対応）、CISA KEV、GitHub Advisory Database、JPCERT/CC（注意喚起・Eyesブログ）、IPA、JVN / JVN iPedia、CISA Advisories、NCSC-UK、MSRC、Chrome / Google Cloud / AWS の公式フィードを並列取得する。
+1. 同梱スクリプトで公式フィード（NVD API 2.0、GHSA、CISA KEV / Advisories、AWS / Google Cloud / Chrome Security、JPCERT/CC、IPA、JVN）から SaaS 関連項目を一括抽出する。
 
    ```sh
-   # 直近24時間（既定・JST表示）
-   python3 <skill-dir>/scripts/fetch_digest.py
-
-   # 特定日（JSTの暦日 00:00〜23:59）、または製品・エコシステム絞り込み
-   python3 <skill-dir>/scripts/fetch_digest.py --date YYYY-MM-DD
-   python3 <skill-dir>/scripts/fetch_digest.py --keyword linux --keyword npm
+   python3 <skill-dir>/scripts/fetch_digest.py                        # 直近24時間（SaaS関連のみ・JST表示）
+   python3 <skill-dir>/scripts/fetch_digest.py --date YYYY-MM-DD      # 指定日（JST 00:00〜23:59）
+   python3 <skill-dir>/scripts/fetch_digest.py --keyword npm          # 技術領域の追加絞り込み
    ```
 
-   週末・祝日で該当0件のときや直近数日分を求められたときは `--hours 72` などで期間を調整し、対象期間を冒頭に明記する。スクリプトを実行できない環境や一部ソースが取得エラーになった場合は、[references/official-sources.md](references/official-sources.md) の公式URLを直接取得して補う。
+   週末等で0件のときは `--hours 72` 等で調整し、対象期間を明記する（全領域が必要な例外時のみ `--all`）。
+2. 上位の悪用確認済み（KEV）や Critical CVE で影響バージョン・修正版が不足していれば、出力内の GHSA・ベンダー公式アドバイザリ・CVE.org を確認して補う。
+3. 公式RSSがない重要発表（npm / PyPI / GitHub Actions 等のサプライチェーン攻撃、Cloudflare / Vercel / Apple `https://support.apple.com/en-us/100100` 等の緊急セキュリティ発表、開発系SaaSの重大インシデント公式発表）は必要に応じて Web 検索で1〜2回補完し、一次情報URLを確認できたものだけ採用する。
 
-2. **重要項目の一次情報確認とニュース補完**
-   - **上位CVEの詳細確認**：悪用確認済み（KEV）や注目度の高い Critical CVE で、NVD概要だけでは影響バージョンや修正版が不明な場合は、出力に含まれるベンダー公式アドバイザリURLや GHSA / JVN ページを確認する。
-   - **公式フィード外の主要ニュース補完**：Apple セキュリティリリース（公式RSSなし）、主要OSS・クラウド・境界機器の緊急アドバイザリ、国内公的機関（NISC等）や企業の重大インシデント公式発表など、その日の主要トピックを Web 検索で 1〜2 回補完し、必ず一次情報URLを確認してから採用する。参照先一覧と検証基準は [references/official-sources.md](references/official-sources.md) を参照。
+## 返し方
 
-## 優先順位と絞り込み
+**①悪用確認済み（KEV）・緊急注意喚起 → ②影響の広い Critical（認証不要RCE、主要クラウド・コンテナ・ランタイム・主要OSS） → ③注目の High** の順に、エンジニアが「自社の本番環境・依存パッケージ・開発端末に影響するか」を即判断できる粒度で簡潔にまとめる。該当がない節は「該当なし」と1行で書く。
 
-月例パッチ公開日（Microsoft Patch Tuesday 等）のように CVSS 7.0 以上が数十〜数百件ある日は、全件を羅列せず**全体の件数と主なベンダー内訳**を先に示したうえで、次の優先順で重要項目を詳しく取り上げる（ユーザーから特定技術スタックの指定があればそれを最優先する）。
-
-1. **悪用確認済み・緊急注意喚起**：CISA KEV 新規追加、JPCERT/CC・IPA・CISA・NCSC-UK が注意喚起を出した脆弱性。
-2. **Critical（CVSS 9.0以上）**：特に認証不要のリモートコード実行・権限昇格・境界機器/主要OS/主要ランタイム/広く使われるOSSパッケージの脆弱性。
-3. **注目の High（CVSS 7.0〜8.9）**：開発者・運用者への影響が広いクラウド、ブラウザ、CI/CD、主要OSSエコシステム（npm / PyPI / Go / Rust 等）の脆弱性。
-
-## 出力構成
-
-日本語で簡潔に整理し、すべての項目に確認済みの完全な公式URLを添える。該当がないセクションは「該当なし（0件）」と1行で示す。
-
-1. **サマリー**：対象期間（JST）、高深刻度CVE総数（Critical / High 内訳）・KEV追加数、その日に最優先で把握すべき要点（1〜3行）。
-2. **悪用確認済み・緊急注意喚起**：CISA KEV 追加案件や JPCERT/CC・IPA・CISA の緊急アラート（CVE ID、対象製品、悪用状況、推奨対応・期限、公式URL）。
-3. **高深刻度CVEピックアップ（Critical / High）**：CVE ID、CVSSスコア（バージョンと採点元）、対象製品・影響バージョン、脆弱性の内容と修正状況、公式URL（NVD / CVE.org とベンダー・GHSA・JVN）。同一ベンダーの大量更新はまとめ行を添える。
-4. **その他セキュリティニュース・公式発表**：公的機関の調査レポート・注意喚起、主要ベンダーのセキュリティアップデート、公式発表された重要インシデント・制度動向の要約と公式URL。
-5. **取得状況・未確認事項**（該当がある場合のみ）：レート制限等で未取得だった公式ソースや、一次発表待ちの事項を1〜2行で明記する。
+1. **サマリー**：対象期間（JST）、SaaS関連の注目件数、その日に最優先で確認すべき要点（1〜3行）。
+2. **悪用確認済み・緊急注意喚起**：該当する KEV 追加や公的機関・クラウド公式の緊急アラート（CVE ID、対象、悪用状況、必要な対応・修正版、公式URL）。
+3. **注目の高深刻度CVE（SaaS / OSS / インフラ）**：CVE ID、CVSS（版・採点元）、対象パッケージ/製品と影響範囲、内容と修正バージョン、公式URL。
+4. **その他セキュリティニュース・公式発表**：サプライチェーン攻撃、クラウド・開発ツールのセキュリティ発表、公的機関の技術レポート等の要約と公式URL。
+5. **補足**（該当がある場合のみ）：取得失敗ソースや未確認事項を1行で添える。
